@@ -1,16 +1,20 @@
 @import Carbon;
 @import os.log;
-static os_log_t sqa_log(void) {
-    static os_log_t l; static dispatch_once_t o;
-    dispatch_once(&o, ^{ l = os_log_create("com.dteoh.SlowQuitApps", "tap"); });
-    return l;
-}
+
 #import "SQAAppDelegate.h"
 #import "SQADialogs.h"
 #import "SQAOverlayWindowController.h"
 #import "SQAPreferences.h"
 #import "SQAStateMachine.h"
 #import "SQAAutostart.h"
+#import "SQAQResolver.h"
+
+static os_log_t sqa_log(void) {
+    static os_log_t l;
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{ l = os_log_create("com.dteoh.SlowQuitApps", "tap"); });
+    return l;
+}
 
 @interface SQAAppDelegate() {
 @private
@@ -20,6 +24,7 @@ static os_log_t sqa_log(void) {
     CFRunLoopSourceRef eventRunLoop;
     CGEventSourceRef appEventSource;
     BOOL appSwitcherActive;
+    CGKeyCode qKeyCode;
 }
 @end
 
@@ -33,15 +38,16 @@ static os_log_t sqa_log(void) {
         overlayView = [[SQAOverlayWindowController alloc] init];
     }
 
+    qKeyCode = [[[SQAQResolver alloc] init] keyCode];
+
     return self;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
     SQADialogs *dialogs = [[SQADialogs alloc] init];
 
-    BOOL ax = hasAccessibility();
-    os_log(sqa_log(), "startup: hasAccessibility=%d", ax);
-    if (!ax) {
+    if (!hasAccessibility()) {
+        os_log(sqa_log(), "accessibility not granted, exiting");
         [dialogs informAccessibilityRequirement];
         // If we terminate now, the special accesibility alert/dialog
         // from the framework/OS will dissappear immediately.
@@ -171,6 +177,14 @@ static os_log_t sqa_log(void) {
     return appEventSource;
 }
 
+- (CGKeyCode)qKeyCode {
+    return qKeyCode;
+}
+
+- (CFMachPortRef)eventTapPort {
+    return eventTapPort;
+}
+
 - (BOOL)shouldHandleCmdQ {
     if (appSwitcherActive) {
         return NO;
@@ -207,21 +221,26 @@ BOOL hasAccessibility() {
 }
 
 CGEventRef eventTapHandler(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {
+    SQAAppDelegate *delegate = (__bridge SQAAppDelegate *)userInfo;
+
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        os_log(sqa_log(), "tap disabled type=%d, re-enabling", type);
-        // NOTE: caller re-enable path not implemented; original code has no re-enable either.
+        os_log(sqa_log(), "tap disabled type=%u, re-enabling", (unsigned)type);
+        CFMachPortRef port = [delegate eventTapPort];
+        if (port) {
+            CGEventTapEnable(port, true);
+        }
         return event;
     }
     if (type != kCGEventFlagsChanged && type != kCGEventKeyDown && type != kCGEventKeyUp) {
         return event;
     }
-    SQAAppDelegate *delegate = (__bridge SQAAppDelegate *)userInfo;
 
     CGKeyCode keyCode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     CGEventFlags flags = CGEventGetFlags(event);
 
     BOOL command = (flags & kCGEventFlagMaskCommand) != 0;
-    BOOL q = keyCode == kVK_ANSI_Q;
+    BOOL ctrl = (flags & kCGEventFlagMaskControl) != 0;
+    BOOL q = keyCode == [delegate qKeyCode];
     BOOL tab = keyCode == kVK_Tab;
 
     // Cannot override App Switcher functionality, so try to detect when it
@@ -233,7 +252,8 @@ CGEventRef eventTapHandler(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         [delegate appSwitcherClosed];
     }
 
-    if (!command || !q) {
+    // Skip Cmd+Ctrl+Q — that's the macOS screen-lock shortcut; must fall through.
+    if (!command || !q || ctrl) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [delegate cmdQNotPressed];
         });
