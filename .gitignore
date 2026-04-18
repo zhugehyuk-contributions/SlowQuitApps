@@ -1,2 +1,5 @@
 xcuserdata
 xcshareddata
+build/
+default.profraw
+.claude/
