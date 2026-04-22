@@ -23,7 +23,15 @@
 }
 
 CGKeyCode whatIsQ() {
-    NSData *rawLayout = (__bridge NSData *)((CFDataRef) TISGetInputSourceProperty(TISCopyCurrentKeyboardInputSource(), kTISPropertyUnicodeKeyLayoutData));
+    // Use *KeyboardLayout* variant: TISCopyCurrentKeyboardInputSource returns
+    // the active input method (e.g. Hangul), whose kTISPropertyUnicodeKeyLayoutData
+    // is NULL. The layout variant returns the underlying keyboard layout.
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    NSData *rawLayout = (__bridge NSData *)((CFDataRef) TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData));
+    if (!rawLayout) {
+        if (source) CFRelease(source);
+        return kVK_ANSI_Q;
+    }
     UInt32 cmdKeyBitmask = (cmdKey >> 8) & 0xFF;
     UInt32 deadKeyState = 0;
     UniChar str[4] = {0, 0, 0, 0};
@@ -57,7 +65,9 @@ CGKeyCode whatIsQ() {
         kVK_ANSI_Y,
         kVK_ANSI_Z
     };
-    for (int i = 0; i < sizeof(candidates); i++) {
+    const size_t candidateCount = sizeof(candidates) / sizeof(candidates[0]);
+    CGKeyCode resolved = kVK_ANSI_Q;
+    for (size_t i = 0; i < candidateCount; i++) {
         CGKeyCode candidate = candidates[i];
         OSStatus status = UCKeyTranslate(rawLayout.bytes,
                                          candidate,
@@ -70,17 +80,16 @@ CGKeyCode whatIsQ() {
                                          &actualLength,
                                          str);
         if (status == paramErr) {
-            // Maybe we shouldn't do this?
             continue;
         }
         NSString *result = [NSString stringWithCharacters:str length:actualLength];
         if ([result isEqualToString:@"q"]) {
-            return candidate;
+            resolved = candidate;
+            break;
         }
     }
-
-    // Give up.
-    return kVK_ANSI_Q;
+    CFRelease(source);
+    return resolved;
 }
 
 @end

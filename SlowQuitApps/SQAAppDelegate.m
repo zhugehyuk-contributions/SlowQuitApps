@@ -1,10 +1,20 @@
 @import Carbon;
+@import os.log;
+
 #import "SQAAppDelegate.h"
 #import "SQADialogs.h"
 #import "SQAOverlayWindowController.h"
 #import "SQAPreferences.h"
 #import "SQAStateMachine.h"
 #import "SQAAutostart.h"
+#import "SQAQResolver.h"
+
+static os_log_t sqa_log(void) {
+    static os_log_t l;
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{ l = os_log_create("com.dteoh.SlowQuitApps", "tap"); });
+    return l;
+}
 
 @interface SQAAppDelegate() {
 @private
@@ -14,6 +24,7 @@
     CFRunLoopSourceRef eventRunLoop;
     CGEventSourceRef appEventSource;
     BOOL appSwitcherActive;
+    CGKeyCode qKeyCode;
 }
 @end
 
@@ -27,6 +38,8 @@
         overlayView = [[SQAOverlayWindowController alloc] init];
     }
 
+    qKeyCode = [[[SQAQResolver alloc] init] keyCode];
+
     return self;
 }
 
@@ -34,6 +47,7 @@
     SQADialogs *dialogs = [[SQADialogs alloc] init];
 
     if (!hasAccessibility()) {
+        os_log(sqa_log(), "accessibility not granted, exiting");
         [dialogs informAccessibilityRequirement];
         // If we terminate now, the special accesibility alert/dialog
         // from the framework/OS will dissappear immediately.
@@ -70,24 +84,25 @@
 
 - (BOOL)registerGlobalHotkeyCG {
     CGEventMask eventMask = CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
-    CFMachPortRef port = CGEventTapCreate(kCGHIDEventTap,
+    CFMachPortRef port = CGEventTapCreate(kCGSessionEventTap,
                                           kCGHeadInsertEventTap,
                                           kCGEventTapOptionDefault, eventMask,
                                           &eventTapHandler, (__bridge void *)self);
+    os_log(sqa_log(), "CGEventTapCreate -> %{public}s", port ? "OK" : "NULL");
     if (!port) {
-        return false;
+        return NO;
     }
 
     CFRunLoopSourceRef runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
-    CGEventTapEnable(port, true);
-    CFRunLoopRun();
 
     eventTapPort = port;
     eventRunLoop = runLoopSource;
     appEventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
 
-    return true;
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(port, true);
+
+    return YES;
 }
 
 - (void)cmdQPressed {
@@ -162,6 +177,14 @@
     return appEventSource;
 }
 
+- (CGKeyCode)qKeyCode {
+    return qKeyCode;
+}
+
+- (CFMachPortRef)eventTapPort {
+    return eventTapPort;
+}
+
 - (BOOL)shouldHandleCmdQ {
     if (appSwitcherActive) {
         return NO;
@@ -198,17 +221,27 @@ BOOL hasAccessibility() {
 }
 
 CGEventRef eventTapHandler(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {
+    SQAAppDelegate *delegate = (__bridge SQAAppDelegate *)userInfo;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        os_log(sqa_log(), "tap disabled type=%u, re-enabling", (unsigned)type);
+        CFMachPortRef port = [delegate eventTapPort];
+        if (port) {
+            CGEventTapEnable(port, true);
+        }
+        return event;
+    }
     if (type != kCGEventFlagsChanged && type != kCGEventKeyDown && type != kCGEventKeyUp) {
         return event;
     }
-    SQAAppDelegate *delegate = (__bridge SQAAppDelegate *)userInfo;
 
-    NSString *stringedKey = stringFromCGKeyboardEvent(event);
+    CGKeyCode keyCode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags flags = CGEventGetFlags(event);
 
-    BOOL command = (CGEventGetFlags(event) & kCGEventFlagMaskCommand) == kCGEventFlagMaskCommand;
-    BOOL ctrl = (CGEventGetFlags(event) & kCGEventFlagMaskControl) == kCGEventFlagMaskControl;
-    BOOL q = [@"q" isEqualToString:stringedKey];
-    BOOL tab = [@"\t" isEqualToString:stringedKey];
+    BOOL command = (flags & kCGEventFlagMaskCommand) != 0;
+    BOOL ctrl = (flags & kCGEventFlagMaskControl) != 0;
+    BOOL q = keyCode == [delegate qKeyCode];
+    BOOL tab = keyCode == kVK_Tab;
 
     // Cannot override App Switcher functionality, so try to detect when it
     // is activated. Ideally the framework would give us a cleaner way to query
@@ -219,10 +252,8 @@ CGEventRef eventTapHandler(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         [delegate appSwitcherClosed];
     }
 
-    // Ignore:
-    // * something that wont start Cmd + Q
-    // * key sequence for starting screen lock activation (Cmd + ^ + Q)
-    if (!command || !q || (command && ctrl)) {
+    // Skip Cmd+Ctrl+Q — that's the macOS screen-lock shortcut; must fall through.
+    if (!command || !q || ctrl) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [delegate cmdQNotPressed];
         });
@@ -244,13 +275,6 @@ CGEventRef eventTapHandler(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         [delegate cmdQNotPressed];
     });
     return event;
-}
-
-NSString * stringFromCGKeyboardEvent(CGEventRef event) {
-    UniCharCount actualStringLength = 0;
-    UniChar unicodeString[4] = {0, 0, 0, 0};
-    CGEventKeyboardGetUnicodeString(event, 1, &actualStringLength, unicodeString);
-    return [NSString stringWithCharacters:unicodeString length:actualStringLength];
 }
 
 @end
